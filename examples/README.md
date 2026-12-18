@@ -91,12 +91,18 @@ Run these commands from `examples/`.
 
 If you copied [the script](embedding_queue.py), install `openai>=3.69.0`.
 Run `python embedding_queue.py` to simulate a 429. You should see
-`Completed 2 jobs in 3 sends`. Only the workers retry. The script sets
-`max_retries=0` on the SDK.
+`Completed 2 jobs in 3 sends`.
+
+The queue sets `max_retries=0`. It reserves one SDK call and its input
+tokens per attempt. With workload identity, a token refresh after a 401
+can trigger a second send. For a strict limit with an API key, disable
+redirects and transport retries too.
 
 Use one `QueueRunner` for workers that share rate limits. Give their jobs
 the same `rate_scope`. Workers reserve requests and tokens before sending
-and share retry delays. Tokenize inputs for the runner's model. Set the runner's
+and share retry delays. Submit competing jobs in one `run()` call. Separate
+calls share limits, but smaller jobs can use up each refill before a larger
+job starts. Tokenize inputs for the runner's model. Set the runner's
 `deadline` in seconds. The clock starts at pickup. It covers the wait and the call.
 
 Use consistent local names for the organization, project, and key in each
@@ -215,9 +221,25 @@ Run the demo again. The image warning disappears.
 
 For other warnings, see `allowed` for suggestions and `source` for the guide.
 
+For Responses, the example can warn about `/top_p` even when the value matches
+your model's default. If the default suits your job, omit `top_p`.
+Check the model guide before changing reasoning effort.
+
 If you see `unverified_effort` at `/reasoning_effort`, the example can't confirm
 that the model accepts `max` in Chat Completions. It still suggests `max` for
 the same model in Responses. Change the effort only if it suits your job.
+
+For Chat Completions, include `tools` or the legacy `functions` field in the
+settings you check. If you omit `reasoning_effort`, include `messages`.
+
+The checker inspects lists and tuples. It leaves iterators untouched.
+If you see `unverified_tools`, convert the field's value to a list once.
+Use the same list in `check_settings` and in the request.
+
+When a function tool requires `reasoning_effort="none"`, the example suggests
+only `none`. If the model doesn't support `none`, it flags `/tools` or
+`/functions` and leaves `allowed` empty. To use reasoning with function tools,
+[use the Responses API](https://developers.openai.com/api/docs/guides/migrate-to-responses#additional-differences).
 
 To check your own inputs, copy the script and [job_input_rules.json](job_input_rules.json)
 into the same folder as your code. Import the functions you need from `check_job_inputs`.
