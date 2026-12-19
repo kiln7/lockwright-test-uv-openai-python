@@ -32,9 +32,12 @@ BILLING = {
 @dataclass
 class Result:
     state: str = "deferred"
+    # Count SDK calls. A credential refresh or transport retry can send an extra HTTP request.
     attempts: int = 0
     response: Response | None = field(default=None, repr=False)
-    error: APIError | asyncio.TimeoutError | None = field(default=None, repr=False)
+    error: APIError | asyncio.TimeoutError | json.JSONDecodeError | UnicodeDecodeError | None = field(
+        default=None, repr=False
+    )
 
 
 def delay(error: APIStatusError, attempt: int) -> float:
@@ -77,7 +80,10 @@ async def run_flex(
     budget_seconds: float = 60,
     progress: list[Result] | None = None,
 ) -> list[Result]:
-    """Use one client, one model and one total time budget. No price-tier fallback."""
+    """Use one client, one model and one total time budget. No price-tier fallback.
+
+    If you reschedule a deferred job, keep its original deadline, earliest retry time, and remaining attempts.
+    """
     if type(max_attempts) is not int or max_attempts < 1:
         raise ValueError("max_attempts must be a positive integer")
     if not math.isfinite(budget_seconds) or budget_seconds <= 0:
@@ -105,10 +111,10 @@ async def run_flex(
         sdk = client.with_options(max_retries=0, on_call_finished=events.append)
     stopping = False
 
-    async def send(text: str, result: Result) -> Response | None:
+    async def send(text: str, result: Result) -> None:
         # The event loop may start this task after the queue deadline.
         if clock() >= deadline:
-            return None
+            return
         result.attempts += 1
         # Until we receive a response, cancellation leaves the outcome unknown.
         result.state = "unknown"
@@ -126,21 +132,33 @@ async def run_flex(
                 for other in results:
                     if other.state == "deferred":
                         other.state = "paused"
-            elif directives in ([], ["true"]) and (error.status_code, error.code) in CAPACITY:
-                result.state = "deferred"
+            elif (error.status_code, error.code) in CAPACITY:
+                # error.body can omit result fields outside the nested error.
+                reply = json.loads(error.response.text.strip())
+                if error.type == "insufficient_quota" or any(
+                    reply.get(key) is not None for key in ("id", "output", "usage")
+                ):
+                    result.state = "unknown"
+                else:
+                    result.state = "deferred" if directives in ([], ["true"]) else "failed"
             else:
                 result.state = "failed"
             raise
         except (APIError, asyncio.TimeoutError) as error:
             result.error = error
             raise
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            result.error = error
         else:
             # A custom transport can return a reply during deadline cleanup.
             result.error = None
+            if not isinstance(response, Response):
+                return
             result.response = response
+            if response.status is None:
+                return
             complete = response.status == "completed" and response.error is None and response.incomplete_details is None
             result.state = "completed" if complete else "failed"
-            return response
         finally:
             if observer is not None and events:
                 # During cleanup the queue can no longer interrupt a slow callback.
@@ -164,8 +182,7 @@ async def run_flex(
                 if result.state == "unknown" and result.error is None:
                     result.error = asyncio.TimeoutError("Queue deadline expired during a send")
                 break
-            if task.result() is None:
-                break
+            task.result()
         except (APIError, asyncio.TimeoutError) as error:
             if result.state == "paused":
                 break

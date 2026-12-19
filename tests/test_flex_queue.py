@@ -65,9 +65,18 @@ def queue(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_ready_work_and_delayed_retry(queue: Any) -> None:
+@pytest.mark.parametrize(
+    ("status", "code", "kind"),
+    [(429, "flex_unavailable", "resource_unavailable"), (503, "server_is_overloaded", "service_unavailable_error")],
+)
+async def test_ready_work_and_delayed_retry(queue: Any, status: int, code: str, kind: str) -> None:
     run, records = queue
-    results = await run({"a": [error(**{"retry-after-ms": "1"}), success()], "b": [success()]})
+    denial = httpx2.Response(
+        status,
+        headers={"retry-after-ms": "1"},
+        json={"error": {"code": code, "type": kind, "message": "Synthetic"}, "usage": None},
+    )
+    results = await run({"a": [denial, success()], "b": [success()]})
     assert [r.state for r in results] == ["completed", "completed"]
     assert [r.attempts for r in results] == [2, 1]
     assert [r["input"] for r in records] == ["a", "b", "a"]
@@ -193,11 +202,67 @@ async def test_no_replay_without_known_capacity(queue: Any, response: httpx2.Res
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "code"), [(429, "flex_unavailable"), (503, "server_is_overloaded")])
+@pytest.mark.parametrize(
+    ("kind", "fields"),
+    [
+        ("resource_unavailable", {"id": "resp_synthetic"}),
+        ("resource_unavailable", {"output": [{"type": "message"}]}),
+        ("resource_unavailable", {"usage": {"input_tokens": 1}}),
+        ("insufficient_quota", {}),
+    ],
+)
+async def test_ambiguous_capacity_reply_keeps_original_error(
+    queue: Any, status: int, code: str, kind: str, fields: dict[str, Any]
+) -> None:
+    run, records = queue
+    payload = {"error": {"code": code, "type": kind, "message": "Synthetic"}, **fields}
+    denial = httpx2.Response(
+        status, json=payload, headers={"x-request-id": "req_synthetic", "x-should-retry": "true", "retry-after": "0"}
+    )
+    uncertain, other = await run({"a": [denial, success()], "b": [success()]})
+    assert (uncertain.state, uncertain.attempts) == ("unknown", 1)
+    assert isinstance(uncertain.error, APIStatusError)
+    assert uncertain.error.request_id == "req_synthetic"
+    assert uncertain.error.response.json() == payload
+    assert other.state == "completed"
+    assert [r["input"] for r in records] == ["a", "b"]
+
+
+@pytest.mark.asyncio
 async def test_uncertain_disconnect(queue: Any) -> None:
     run, records = queue
     [result] = await run({"a": [httpx2.ReadError("Synthetic disconnect")]})
     assert (result.state, result.attempts, len(records)) == ("unknown", 1, 1)
     assert isinstance(result.error, APIConnectionError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "response_id"),
+    [
+        (httpx2.Response(200, content=b"{", headers={"content-type": "application/json"}), None),
+        (httpx2.Response(200, content=b"\xff", headers={"content-type": "application/json"}), None),
+        (httpx2.Response(200, content=b"null", headers={"content-type": "application/json"}), None),
+        (httpx2.Response(200, text="Unexpected reply"), None),
+        (httpx2.Response(200, json={"id": "resp_partial"}), "resp_partial"),
+    ],
+)
+async def test_uncertain_reply_does_not_interrupt_capacity_recovery(
+    queue: Any, reply: httpx2.Response, response_id: str | None
+) -> None:
+    run, records = queue
+    results = await run(
+        {
+            "a": [success()],
+            "b": [error(**{"retry-after": "0"}), reply],
+            "c": [error(503, "server_is_overloaded", **{"retry-after": "0"}), success()],
+        }
+    )
+    assert [(r.state, r.attempts) for r in results] == [("completed", 1), ("unknown", 2), ("completed", 2)]
+    assert [r["input"] for r in records] == ["a", "b", "c", "b", "c"]
+    assert results[0].response.id == results[2].response.id == "resp_synthetic"
+    assert (results[1].response.id if results[1].response is not None else None) == response_id
 
 
 @pytest.mark.asyncio
